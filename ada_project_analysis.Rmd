@@ -1,0 +1,825 @@
+---
+title: "Personal Health Care Provider and Past-year LDCT Lung Cancer Screening Among Screening-Eligible U.S. Adults (BRFSS 2024)"
+author: "Perla Dong"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+# Model chunks are cached (cache = TRUE) to make re-knitting quicker. autodep re-runs a chunk when objects it uses
+# change. If you change the recoding, delete the ada_project_analysis_cache/ folder to be safe.
+knitr::opts_chunk$set(autodep = TRUE)
+```
+
+# 0. Packages
+
+Run the install line once in the Console (not in the Rmd).
+
+```{r packages}
+# install.packages(c("haven", "dplyr", "forcats", "survey", "gtsummary", "gt",
+#                    "flextable", "car", "svydiags", "ggplot2", "dagitty", "ggdag"))
+library(haven)      # read SAS transport (.XPT) files
+library(dplyr)      # data management
+library(forcats)    # factor helpers
+library(survey)     # complex survey analysis
+library(gtsummary)  # Table 1 / regression tables
+library(car)        # (G)VIF
+library(ggplot2)    # forest plot
+
+# BRFSS has strata with a single PSU after subsetting; "adjust" centers those
+# strata at the grand mean (CDC-recommended conservative option)
+options(survey.lonely.psu = "adjust")
+
+dir.create("output", showWarnings = FALSE)
+
+# For the Methods slide ("Include R version")
+R.version.string
+packageVersion("survey")
+```
+
+# 1. Import the raw data
+
+Folder layout of the RStudio project (relative paths only):
+
+```
+ADA_project/
+├── ada_project_analysis.Rmd     <- this file
+├── data/raw/LLCP2024XPT.zip     <- downloaded from CDC, never edited
+└── output/                      <- tables and figures written here
+```
+
+Source: <https://www.cdc.gov/brfss/annual_data/annual_2024.html> → "SAS Transport Format" (LLCP2024XPT.zip).
+The unzipped file is named `LLCP2024.XPT ` (CDC files often contain a **trailing space**), so it is located by pattern rather than typed by name.
+
+```{r import}
+raw_dir  <- "data/raw"
+zip_path <- file.path(raw_dir, "LLCP2024XPT.zip")
+
+find_xpt <- function() list.files(raw_dir, pattern = "^LLCP2024\\.XPT",
+                                  ignore.case = TRUE, full.names = TRUE)
+if (length(find_xpt()) == 0) {
+  if (!file.exists(zip_path)) stop(
+    "Cannot find ", zip_path, ". Current working directory is: ", getwd(),
+    "\nPut this Rmd inside the project folder (next to the .Rproj file) and the zip in data/raw/.")
+  unzip(zip_path, exdir = raw_dir)
+}
+xpt_file <- find_xpt()[1]
+xpt_file
+
+# Only the variables needed (the full file has 457,670 rows x 345 columns).
+# Names follow the 2024 codebook / calculated-variables document.
+keep_vars <- c(
+  # design
+  "_STATE", "_STSTR", "_PSU", "_LLCPWT",
+  # demographics
+  "_AGE80", "SEXVAR", "_RACEGR3", "_EDUCAG", "_INCOMG1", "MARITAL",
+  # smoking & lung cancer screening (raw items)
+  "SMOKE100", "SMOKDAY2", "LCSFIRST", "LCSLAST", "LCSNUMCG",
+  "LCSLAST_", "LCSNUMC_",   # 2024 public file: CDC-cleaned versions (used if raw items absent)
+  "LCSCTSC1", "LCSSCNCR", "LCSCTWHN",
+  # CDC calculated LCS variables (used to cross-check our derivation)
+  "_SMOKER3", "_PACKYRS", "_LCSYSMK", "_LCSYQTS", "_LCSELIG", "_LCSCTSN",
+  # exposure, modifier, covariates, descriptive-only
+  "PERSDOC3", "_HLTHPL2", "CHCCOPD3", "CHCOCNC1", "CHECKUP1", "MEDCOST1"
+)
+
+raw <- read_xpt(xpt_file, col_select = any_of(keep_vars)) |> zap_labels()
+
+# Any variable not found? (confirm the name in USCODE24_LLCP_082125.HTML)
+setdiff(keep_vars, names(raw))
+
+# R names cannot start with "_" -> rename "_AGE80" to "x_AGE80", etc.
+names(raw) <- sub("^_", "x_", names(raw))
+dim(raw)
+```
+
+# 2. Recode variables
+
+Rules (from the 2024 codebook): 7/77/777 = don't know, 9/99/999 = refused → `NA`, unless stated otherwise. The raw object `raw` is never modified; everything is written to a new object `brfss`.
+
+```{r recode}
+# keep x if it is one of the valid codes, otherwise NA
+valid <- function(x, codes) ifelse(x %in% codes, x, NA)
+
+# The 2024 public-use file does not contain the raw LCSLAST item; it has the
+# CDC-cleaned LCSLAST_ (age last smoked regularly: 1-80, 81 = 81+, DK/refused
+# already set to missing). Same idea for LCSNUMCG / LCSNUMC_. Use the raw item
+# if present, otherwise the cleaned one. (Top-code 81 never matters here because
+# age last smoked cannot exceed current age, which is <= 79.)
+pick <- function(raw_name, clean_name) {
+  if (raw_name %in% names(raw)) raw[[raw_name]] else raw[[clean_name]]
+}
+lcslast_src <- pick("LCSLAST",  "LCSLAST_")
+lcsnum_src  <- pick("LCSNUMCG", "LCSNUMC_")
+c(LCSLAST_used = ifelse("LCSLAST" %in% names(raw), "LCSLAST", "LCSLAST_"),
+  LCSNUMCG_used = ifelse("LCSNUMCG" %in% names(raw), "LCSNUMCG", "LCSNUMC_"))
+
+brfss <- raw |>
+  mutate(
+    # ---- geography: 49 states + DC (TN not in 2024 file); drop GU(66), PR(72), VI(78)
+    state_ok = x_STATE <= 56,
+
+    # ---- age (_AGE80 = imputed age in years, top-coded at 80)
+    age    = x_AGE80,
+    agecat = cut(age, c(49, 59, 69, 79), labels = c("50-59", "60-69", "70-79")),
+
+    # ---- smoking status
+    smk = case_when(
+      SMOKE100 == 1 & SMOKDAY2 %in% 1:2 ~ "Current",
+      SMOKE100 == 1 & SMOKDAY2 == 3     ~ "Former"
+    ) |> factor(levels = c("Former", "Current")),
+
+    # ---- pack-years (BRFSS raw items)
+    # LCSFIRST: age started smoking regularly (1-100; 888 = never smoked regularly)
+    # LCSLAST : age last smoked regularly (former smokers, 1-100)
+    # LCSNUMCG: cigarettes/day (1-300)
+    never_regular = LCSFIRST %in% 888,
+    first   = valid(LCSFIRST, 1:100),
+    last    = valid(lcslast_src, 1:100),
+    cigday  = valid(lcsnum_src, 1:300),
+    yrs_smoked = case_when(
+      smk == "Current" ~ age  - first,
+      smk == "Former"  ~ last - first
+    ),
+    yrs_smoked = ifelse(yrs_smoked < 0, NA, yrs_smoked),      # inconsistent ages
+    packyrs    = (cigday / 20) * yrs_smoked,
+    packyrs    = ifelse(never_regular, 0, packyrs),           # 888 -> not eligible
+    yrs_quit   = ifelse(smk == "Former", age - last, 0),
+    yrs_quit   = ifelse(yrs_quit < 0, NA, yrs_quit),
+    pkyr_cat   = cut(packyrs, c(20, 30, 40, Inf), right = FALSE,
+                     labels = c("20-<30", "30-<40", ">=40")),
+
+    # ---- outcome: past-year LDCT screening
+    # LCSCTSC1 ever chest CT (1 yes, 2 no); LCSSCNCR mainly to screen (1/2);
+    # LCSCTWHN most recent screening CT: 1 = within past year, 2-6 = longer ago
+    ldct = case_when(
+      LCSCTSC1 == 2                                     ~ 0,
+      LCSCTSC1 == 1 & LCSSCNCR == 2                     ~ 0,
+      LCSCTSC1 == 1 & LCSSCNCR == 1 & LCSCTWHN == 1     ~ 1,
+      LCSCTSC1 == 1 & LCSSCNCR == 1 & LCSCTWHN %in% 2:6 ~ 0
+    ),
+    ldct_f = factor(ldct, 0:1, c("No", "Yes")),
+
+    # ---- exposure: personal health care provider (PERSDOC3: 1 one, 2 more, 3 no)
+    prov = case_when(PERSDOC3 %in% 1:2 ~ "Yes", PERSDOC3 == 3 ~ "No") |>
+      factor(levels = c("No", "Yes")),
+
+    # ---- effect modifier: insurance (_HLTHPL2: 1 insured, 2 uninsured, 9 missing)
+    ins = case_when(x_HLTHPL2 == 1 ~ "Insured", x_HLTHPL2 == 2 ~ "Uninsured") |>
+      factor(levels = c("Insured", "Uninsured")),
+
+    # ---- covariates
+    sex = factor(SEXVAR, 1:2, c("Male", "Female")),
+    race = case_when(
+      x_RACEGR3 == 1 ~ "NH White", x_RACEGR3 == 2 ~ "NH Black",
+      x_RACEGR3 == 5 ~ "Hispanic", x_RACEGR3 %in% 3:4 ~ "Other/multiracial"
+    ) |> factor(levels = c("NH White", "NH Black", "Hispanic", "Other/multiracial")),
+    educ = factor(valid(x_EDUCAG, 1:4), 1:4,
+                  c("<High school", "High school/GED", "Some college", "College graduate")),
+    income = case_when(
+      x_INCOMG1 %in% 1:2 ~ "<$25k",     x_INCOMG1 %in% 3:4 ~ "$25k-<50k",
+      x_INCOMG1 == 5     ~ "$50k-<100k", x_INCOMG1 %in% 6:7 ~ ">=$100k",
+      TRUE               ~ "Unknown"   # 9 or missing kept as its own category
+    ) |> factor(levels = c(">=$100k", "$50k-<100k", "$25k-<50k", "<$25k", "Unknown")),
+    marital = case_when(
+      MARITAL %in% c(1, 6) ~ "Married/partnered",
+      MARITAL %in% 2:4     ~ "Divorced/separated/widowed",
+      MARITAL == 5         ~ "Never married"
+    ) |> factor(levels = c("Married/partnered", "Divorced/separated/widowed", "Never married")),
+    copd   = factor(valid(CHCCOPD3, 1:2), 2:1, c("No", "Yes")),
+    cancer = factor(valid(CHCOCNC1, 1:2), 2:1, c("No", "Yes")),
+
+    # ---- descriptive only (likely mediators -> NOT adjusted for)
+    checkup = case_when(CHECKUP1 == 1 ~ "Past year", CHECKUP1 %in% c(2:4, 8) ~ "Not in past year") |>
+      factor(levels = c("Past year", "Not in past year")),
+    costbar = factor(valid(MEDCOST1, 1:2), 2:1, c("No", "Yes"))
+  )
+```
+
+## 2.1 Cross-check against CDC's calculated variables
+
+CDC's 2024 file includes `_PACKYRS`, `_LCSYQTS`, `_LCSELIG` (USPSTF eligibility) and `_LCSCTSN` (1 = screening CT within 1 year). Our derivation should agree closely; large disagreements mean a coding error.
+
+```{r crosscheck}
+chk <- brfss |> filter(state_ok, age >= 50, age <= 79)
+
+# pack-years: ours vs CDC
+if ("x_PACKYRS" %in% names(chk)) {
+  print(summary(chk$packyrs - chk$x_PACKYRS))
+}
+# outcome: ours vs CDC (_LCSCTSN 1 should equal ldct = 1; 2-4 should equal 0)
+if ("x_LCSCTSN" %in% names(chk)) {
+  print(with(chk, table(ours = ldct, cdc_LCSCTSN = x_LCSCTSN, useNA = "ifany")))
+}
+```
+
+# 3. Eligibility and analytic sample (flow diagram counts)
+
+Sequential criteria; each step counts **unweighted** respondents remaining. These numbers fill the participant flow diagram.
+
+```{r flow}
+brfss <- brfss |>
+  mutate(
+    s1_state   = state_ok,
+    s2_age     = s1_state & age >= 50 & age <= 79,
+    s3_ever    = s2_age & SMOKE100 %in% 1,
+    s4_status  = s3_ever & !is.na(smk),
+    # LCSFIRST = 888 (never smoked regularly) is "determined ineligible", not missing
+    s5_pkyr_ok = s4_status & (never_regular |
+                   (!is.na(packyrs) & (smk == "Current" | !is.na(yrs_quit)))),
+    s6_pkyr20  = s5_pkyr_ok & packyrs >= 20,
+    s7_quit15  = s6_pkyr20 & (smk == "Current" | yrs_quit <= 15),   # = USPSTF eligible
+    s8_outcome = s7_quit15 & !is.na(ldct),
+    s9_expo    = s8_outcome & !is.na(prov),
+    s10_cov    = s9_expo & !is.na(ins) & !is.na(sex) & !is.na(race) & !is.na(educ) &
+                 !is.na(marital) & !is.na(copd) & !is.na(cancer) & !is.na(pkyr_cat)
+  ) |>
+  mutate(across(matches("^s[0-9]+_"), ~ coalesce(.x, FALSE))) |>   # NA -> FALSE
+  mutate(analytic = s10_cov)
+
+flow <- tibble(
+  step = c("BRFSS 2024 total records",
+           "49 states + DC (territories removed)",
+           "Aged 50-79",
+           "Ever smoked >=100 cigarettes",
+           "Known current/former smoking status",
+           "Pack-years and years since quitting computable",
+           ">=20 pack-years",
+           "Current smoker or quit <=15 years (USPSTF-eligible)",
+           "Non-missing outcome (past-year LDCT)",
+           "Non-missing exposure (personal provider)",
+           "Non-missing covariates (ANALYTIC SAMPLE)"),
+  n_remaining = c(nrow(brfss), sum(brfss$s1_state), sum(brfss$s2_age),
+                  sum(brfss$s3_ever), sum(brfss$s4_status), sum(brfss$s5_pkyr_ok),
+                  sum(brfss$s6_pkyr20), sum(brfss$s7_quit15), sum(brfss$s8_outcome),
+                  sum(brfss$s9_expo), sum(brfss$s10_cov))
+) |>
+  mutate(n_excluded = lag(n_remaining) - n_remaining)
+flow
+write.csv(flow, "output/flow_counts.csv", row.names = FALSE)
+
+# our eligibility vs CDC _LCSELIG (1 = eligible) among 50-79 in the states
+if ("x_LCSELIG" %in% names(brfss)) {
+  print(with(filter(brfss, s2_age),
+             table(ours = s7_quit15, cdc_LCSELIG = x_LCSELIG, useNA = "ifany")))
+}
+```
+
+## 3.1 Figure 1 — participant flow diagram
+
+```{r fig1, fig.width = 8, fig.height = 7.5}
+f <- setNames(flow$n_remaining, c("total", "states", "age", "ever", "status",
+                                  "pkyr_ok", "pkyr20", "elig", "outcome", "expo", "cov"))
+fm <- function(x) format(x, big.mark = ",")
+main_box <- data.frame(
+  y = c(6, 5, 4, 3, 2, 1),
+  label = c(paste0("BRFSS 2024 respondents\nn = ", fm(f["total"])),
+            paste0("49 states + DC\nn = ", fm(f["states"])),
+            paste0("Aged 50-79 years\nn = ", fm(f["age"])),
+            paste0("Ever smoked >=100 cigarettes\nn = ", fm(f["ever"])),
+            paste0("Eligible under 2021 USPSTF criteria\nn = ", fm(f["elig"])),
+            paste0("Analytic sample\nn = ", fm(f["cov"]))))
+excl_box <- data.frame(
+  y = c(5.5, 4.5, 3.5, 2.5, 1.5),
+  label = c(paste0("Excluded: territories (n = ", fm(f["total"] - f["states"]), ")"),
+            paste0("Excluded: age <50 or >=80 (n = ", fm(f["states"] - f["age"]), ")"),
+            paste0("Excluded: never/unknown smoking (n = ", fm(f["age"] - f["ever"]), ")"),
+            paste0("Excluded (n = ", fm(f["ever"] - f["elig"]), "):\n",
+                   "  unknown current/former status: ", fm(f["ever"] - f["status"]), "\n",
+                   "  pack-years/quit years missing: ", fm(f["status"] - f["pkyr_ok"]), "\n",
+                   "  <20 pack-years: ", fm(f["pkyr_ok"] - f["pkyr20"]), "\n",
+                   "  quit >15 years ago: ", fm(f["pkyr20"] - f["elig"])),
+            paste0("Excluded (n = ", fm(f["elig"] - f["cov"]), "):\n",
+                   "  missing LDCT screening: ", fm(f["elig"] - f["outcome"]), "\n",
+                   "  missing personal provider: ", fm(f["outcome"] - f["expo"]), "\n",
+                   "  missing covariates: ", fm(f["expo"] - f["cov"]))))
+
+fig1 <- ggplot() +
+  geom_segment(aes(x = 0, xend = 0, y = 5.8, yend = 1.2),
+               arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_segment(data = excl_box, aes(x = 0, xend = 0.9, y = y, yend = y),
+               arrow = arrow(length = unit(0.15, "cm"))) +
+  geom_label(data = main_box, aes(x = 0, y = y, label = label),
+             size = 3.3, label.padding = unit(0.4, "lines"), fill = "white") +
+  geom_label(data = excl_box, aes(x = 0.95, y = y, label = label),
+             size = 2.9, hjust = 0, label.padding = unit(0.35, "lines"), fill = "grey95") +
+  xlim(-1.2, 3.2) + ylim(0.6, 6.4) +
+  theme_void()
+fig1
+ggsave("output/figure1_flow.png", fig1, width = 8, height = 7.5, dpi = 300, bg = "white")
+```
+
+# 4. Survey design
+
+The design is defined on the **full file**, then the analytic sample is selected with `subset()` so that standard errors use all strata/PSUs (deleting rows first would give wrong variances). Lung cancer screening was a 2024 core section, so the core final weight `_LLCPWT` is used.
+
+```{r design}
+des_all <- svydesign(ids = ~x_PSU, strata = ~x_STSTR, weights = ~x_LLCPWT,
+                     nest = TRUE, data = brfss)
+
+# SPEED FIX (does not change any estimate or SE):
+# nest = TRUE stores PSU ids as a factor with ~457,000 levels, and subset() keeps
+# all of them. The variance code then loops over every level within every stratum,
+# so a single svymean() took ~45 s and Table 1 would take hours. Converting the
+# ids to integer codes keeps the same grouping and makes each call < 1 s.
+des_all$cluster[] <- lapply(des_all$cluster, as.integer)
+
+des <- subset(des_all, analytic)
+
+# analytic sample, unweighted n and weighted population size
+c(n_unweighted = sum(brfss$analytic), N_weighted = round(sum(weights(des))))
+
+# overall weighted prevalence of past-year LDCT
+svyciprop(~ I(ldct == 1), des, method = "logit")
+```
+
+# 5. Descriptive statistics (Table 1)
+
+Cells are unweighted n (weighted %), by personal provider status; p-values are Rao–Scott design-adjusted chi-square tests.
+
+```{r table1, cache = TRUE}
+t1_vars <- c("ldct_f", "ins", "agecat", "sex", "race", "educ", "income", "marital",
+             "smk", "pkyr_cat", "copd", "cancer", "checkup", "costbar")
+t1_labels <- list(
+  ldct_f ~ "Past-year LDCT screening", ins ~ "Health insurance",
+  agecat ~ "Age, years", sex ~ "Sex", race ~ "Race/ethnicity", educ ~ "Education",
+  income ~ "Household income", marital ~ "Marital status", smk ~ "Smoking status",
+  pkyr_cat ~ "Pack-years", copd ~ "COPD", cancer ~ "Prior cancer",
+  checkup ~ "Routine checkup (descriptive)", costbar ~ "Cost barrier to care (descriptive)"
+)
+
+table1 <- des |>
+  tbl_svysummary(
+    by = prov, include = all_of(t1_vars), label = t1_labels,
+    statistic = all_categorical() ~ "{n_unweighted} ({p}%)",
+    digits = all_categorical() ~ c(0, 1), missing = "no"
+  ) |>
+  add_overall() |>
+  add_p() |>                                   # Rao-Scott chi-square
+  modify_spanning_header(c("stat_1", "stat_2") ~ "**Personal health care provider**") |>
+  # header: unweighted n (matches the cells); weighted N is reported in the text
+  modify_header(all_stat_cols() ~ "**{level}** (n = {n_unweighted})") |>
+  modify_caption("Table 1. Characteristics of screening-eligible adults by personal health care provider status, BRFSS 2024. Values are unweighted n (weighted %).") |>
+  bold_labels()
+table1
+```
+
+## 5.1 Screening prevalence by provider × insurance, and sparse-cell check
+
+```{r crosstabs}
+# weighted % screened in each provider x insurance cell
+svyby(~ ldct, ~ prov + ins, des, svymean, na.rm = TRUE)
+
+# UNWEIGHTED counts: provider x insurance x screening (look for cells < 10)
+an <- filter(brfss, analytic)
+ftable(xtabs(~ ins + prov + ldct_f, data = an))
+```
+
+# 6. DAG (Appendix Figure A1)
+
+Confounders: common causes of having a provider and being screened. Routine checkup and cost barriers are treated as mediators (provider → checkup/discussion → LDCT order), so they are **not** adjusted for.
+
+```{r dag, fig.width = 10, fig.height = 7, eval = requireNamespace("ggdag", quietly = TRUE)}
+library(ggdag)
+dag <- dagify(
+  LDCT      ~ Provider + Age + Sex + Race + Education + Income + Marital +
+              Insurance + Smoking + PackYears + COPD + Cancer + Checkup,
+  Provider  ~ Age + Sex + Race + Education + Income + Marital + Insurance +
+              Smoking + COPD + Cancer,
+  Checkup   ~ Provider,                       # mediator: NOT adjusted for
+  Insurance ~ Age + Race + Income,
+  Income    ~ Race + Education,
+  Education ~ Race,
+  COPD      ~ Age + PackYears,
+  Cancer    ~ Age,
+  exposure = "Provider", outcome = "LDCT",
+  labels = c(LDCT = "Past-year LDCT screening", Provider = "Personal health care provider",
+             Age = "Age", Sex = "Sex", Race = "Race/ethnicity", Education = "Education",
+             Income = "Household income", Marital = "Marital status",
+             Insurance = "Health insurance", Smoking = "Smoking status",
+             PackYears = "Pack-years", COPD = "COPD", Cancer = "Prior cancer",
+             Checkup = "Routine checkup (mediator)")
+)
+# minimal sufficient adjustment set(s), and check that our full set is valid
+dagitty::adjustmentSets(dag, type = "minimal")
+dagitty::isAdjustmentSet(dag, c("Age", "Sex", "Race", "Education", "Income", "Marital",
+                                "Insurance", "Smoking", "PackYears", "COPD", "Cancer"))
+
+set.seed(2024)   # fixed layout
+p_dag <- ggdag_status(dag, use_labels = "label", text = FALSE, node_size = 8) +
+  theme_dag() + theme(legend.position = "bottom")
+p_dag
+ggsave("output/figure_dag.png", p_dag, width = 10, height = 7, dpi = 300, bg = "white")
+# Tip: if the layout is crowded, redraw the same DAG at https://www.dagitty.net
+# for the slide, but keep this code as the record of the adjustment set.
+```
+
+# 7. Objective a — provider and past-year LDCT
+
+`quasibinomial()` is used instead of `binomial()` with `svyglm` (same estimates, avoids the non-integer-weights warning).
+
+```{r obj_a, cache = TRUE}
+covars <- c("ins", "agecat", "sex", "race", "educ", "income", "marital",
+            "smk", "pkyr_cat", "copd", "cancer")
+f_crude <- ldct ~ prov
+f_adj   <- reformulate(c("prov", covars), response = "ldct")
+
+m_crude <- svyglm(f_crude, design = des, family = quasibinomial())
+m_adj   <- svyglm(f_adj,   design = des, family = quasibinomial())
+
+# helper: OR, 95% CI, p for one coefficient
+or_of <- function(m, term = "provYes") {
+  b  <- unname(coef(m)[term]); se <- unname(SE(m)[term])
+  q  <- qt(0.975, df = m$df.residual)
+  p  <- summary(m)$coefficients[term, 4]
+  c(OR = exp(b), LCL = exp(b - q * se), UCL = exp(b + q * se), p = p)
+}
+rbind(crude = or_of(m_crude), adjusted = or_of(m_adj)) |> round(3)
+```
+
+## 7.1 Change-in-estimate for variables with uncertain causal role
+
+All DAG confounders stay in the model. For variables whose role is uncertain (edit the list), drop each one and see whether the provider OR changes by ≥10%.
+
+```{r cie, cache = TRUE}
+uncertain <- c("marital", "cancer")    # <- edit based on your DAG
+or_full <- or_of(m_adj)["OR"]
+
+cie <- sapply(uncertain, function(v) {
+  m_red <- svyglm(reformulate(c("prov", setdiff(covars, v)), "ldct"),
+                  design = des, family = quasibinomial())
+  or_red <- or_of(m_red)["OR"]
+  c(OR_without = unname(or_red),
+    pct_change = unname(100 * abs(or_red - or_full) / or_full))
+})
+round(t(cie), 3)    # >=10% -> keep; <10% -> may drop (state your decision)
+```
+
+## 7.2 Supplementary: full adjusted model (all covariates)
+
+For your own checking or an appendix only. The FP7 rubric says slides should show the OR for the **main exposure only**; the presentation-ready Table 2 is in Section 11.
+
+```{r table_full_model}
+lbl <- c(list(prov ~ "Personal health care provider"), t1_labels[2:12])
+t2_crude <- tbl_regression(m_crude, exponentiate = TRUE,
+                           label = list(prov ~ "Personal health care provider"))
+t2_adj   <- tbl_regression(m_adj, exponentiate = TRUE, label = lbl)
+table_full <- tbl_merge(list(t2_crude, t2_adj), tab_spanner = c("**Crude**", "**Adjusted**")) |>
+  bold_labels()
+table_full
+```
+
+# 8. Objective b — effect modification by insurance
+
+```{r obj_b, cache = TRUE}
+f_int <- update(f_adj, . ~ . + prov:ins)
+m_int <- svyglm(f_int, design = des, family = quasibinomial())
+
+# design-based Wald test of the interaction term
+int_wald <- regTermTest(m_int, ~ prov:ins, method = "Wald")
+int_wald
+# Rao-Scott working likelihood-ratio test (alternative)
+regTermTest(m_int, ~ prov:ins, method = "LRT")
+
+# helper: provider OR (Yes vs No) within each insurance stratum of an interaction model
+strat_ci <- function(m) {
+  int_name <- grep("^provYes:ins", names(coef(m)), value = TRUE)
+  L  <- list(Insured   = setNames(1, "provYes"),
+             Uninsured = setNames(c(1, 1), c("provYes", int_name)))
+  sc <- svycontrast(m, L)
+  q  <- qt(0.975, m$df.residual)
+  data.frame(stratum = names(L), OR = exp(coef(sc)),
+             LCL = exp(coef(sc) - q * SE(sc)), UCL = exp(coef(sc) + q * SE(sc)),
+             row.names = NULL)
+}
+strat_or <- strat_ci(m_int)          # adjusted, stratum-specific
+strat_or
+
+# unadjusted stratum-specific ORs (for the Table 2 "Unadjusted" columns)
+m_crude_int <- svyglm(ldct ~ prov * ins, design = des, family = quasibinomial())
+strat_or_crude <- strat_ci(m_crude_int)
+strat_or_crude
+int_name <- grep("^provYes:ins", names(coef(m_int)), value = TRUE)
+
+# ratio of ORs (exp of interaction coefficient)
+exp(coef(m_int)[int_name])
+```
+
+# 9. Model assumptions and diagnostics
+
+## 9.1 Events per parameter
+
+```{r epv}
+n_events <- min(table(an$ldct))                  # smaller outcome category
+n_param  <- length(coef(m_int)) - 1              # excluding intercept
+c(smaller_category = n_events, parameters = n_param, EPV = round(n_events / n_param, 1))
+```
+
+## 9.2 Multicollinearity (GVIF)
+
+For factors, compare GVIF^(1/(2·Df)) with √5 ≈ 2.24 (equivalent to VIF = 5).
+
+```{r vif}
+v <- car::vif(m_adj)
+v
+any(v[, "GVIF^(1/(2*Df))"]^2 > 5)
+```
+
+## 9.3 Influential observations (design-adjusted Cook's D and DFBETAS)
+
+`svydiags` builds residual covariance matrices, so the model is refit on a design containing only the analytic sample (point estimates are identical; this is only for diagnostics).
+
+```{r influence, cache = TRUE}
+des_diag <- svydesign(ids = ~x_PSU, strata = ~x_STSTR, weights = ~x_LLCPWT,
+                      nest = TRUE, data = an)
+des_diag$cluster[] <- lapply(des_diag$cluster, as.integer)   # same speed fix
+m_diag <- svyglm(f_adj, design = des_diag, family = quasibinomial())
+
+# design-adjusted (svydiags); cut-off 3 is suggested in the svydiags help page.
+# If svydiags fails, fall back to weighted cooks.distance() with the usual 4/n.
+cooks <- tryCatch(
+  as.numeric(svydiags::svyCooksD(m_diag, stvar = "x_STSTR", clvar = "x_PSU", doplot = FALSE)),
+  error = function(e) { message("svyCooksD failed: ", conditionMessage(e)); NULL })
+# svydiags can also "succeed" but return only NA for logistic models -> treat as failure
+if (is.null(cooks) || all(!is.finite(cooks))) {
+  message("svyCooksD gave no usable values -> using weighted cooks.distance() with 4/n")
+  cooks <- as.numeric(cooks.distance(m_diag)); cook_cut <- 4 / nrow(an)
+  cook_method <- "weighted Cook's D, 4/n rule"
+} else { cook_cut <- 3; cook_method <- "design-adjusted Cook's D (svydiags)" }
+cook_method
+summary(cooks)
+c(cutoff = cook_cut, n_over_cutoff = sum(cooks > cook_cut, na.rm = TRUE))
+
+dfb <- tryCatch(
+  svydiags::svydfbetas(m_diag, stvar = "x_STSTR", clvar = "x_PSU"),
+  error = function(e) { message("svydfbetas failed: ", conditionMessage(e)); NULL })
+dfb_prov <- NULL; dfb_method <- "design-adjusted DFBETAS (svydiags)"
+if (!is.null(dfb)) {
+  dfb_prov <- dfb$Dfbetas[which(names(coef(m_diag)) == "provYes"), ]
+  cut <- dfb$cutoff
+}
+if (is.null(dfb_prov) || all(!is.finite(dfb_prov)) || !isTRUE(is.finite(cut))) {
+  message("svydfbetas gave no usable values -> using weighted dfbetas() with 2/sqrt(n)")
+  dfb_prov <- dfbetas(m_diag)[, "provYes"]
+  cut <- 2 / sqrt(nrow(an)); dfb_method <- "weighted DFBETAS, 2/sqrt(n) rule"
+}
+c(cutoff = cut, n_over_cutoff = sum(abs(dfb_prov) > cut, na.rm = TRUE))
+
+# Who are the high-DFBETAS observations? With a rare outcome they are usually
+# the few SCREENED people in small cells (e.g., no provider). They are real data,
+# so do NOT delete them all - that creates separation and absurd ORs.
+table(high_dfbeta = abs(dfb_prov) > cut, screened = an$ldct, prov = an$prov)
+
+# Sensitivity: refit without observations over the Cook's D cut-off only
+# (only if the flagged set is not simply "the screened people")
+infl <- which(cooks > cook_cut)
+share_events <- sum(an$ldct[infl]) / sum(an$ldct)
+cat("Flagged:", length(infl), "obs; share of all screened cases flagged:",
+    round(share_events, 3), "\n")
+m_noinfl <- NULL
+if (length(infl) > 0 && share_events < 0.10) {
+  keep <- !(seq_len(nrow(an)) %in% infl)
+  m_noinfl <- svyglm(f_adj, design = subset(des_diag, keep), family = quasibinomial())
+  print(round(rbind(all = or_of(m_adj), without_influential = or_of(m_noinfl)), 3))
+} else if (length(infl) > 0) {
+  cat("Flagged observations are mostly the outcome events themselves (rare outcome);\n",
+      "deleting them would remove the outcome, so no deletion sensitivity is run.\n",
+      "Report this and keep all observations.\n")
+}
+```
+
+Linearity of the logit (Box–Tidwell) is **not** applicable: every predictor is categorical.
+
+## 9.4 Nested-model comparison
+
+The adjusted model vs. adjusted + interaction comparison is the `regTermTest(..., method = "LRT")` result in Section 8 (identical to `anova(m_adj, m_int)`, which would refit the model a second time).
+
+# 10. Sensitivity analyses
+
+## 10.1 Objective b restricted to ages 50–64
+
+```{r sens_age, cache = TRUE}
+des_5064 <- subset(des, age <= 64)
+des_5064$variables$agecat <- droplevels(des_5064$variables$agecat)
+
+m_int_5064 <- svyglm(f_int, design = des_5064, family = quasibinomial())
+int_wald_5064 <- regTermTest(m_int_5064, ~ prov:ins, method = "Wald")
+int_wald_5064
+strat_or_5064 <- strat_ci(m_int_5064)
+strat_or_5064
+
+# unweighted cells in this age group
+ftable(xtabs(~ ins + prov + ldct_f, data = filter(an, age <= 64)))
+```
+
+## 10.2 Prevalence ratios (survey-weighted Poisson, log link)
+
+```{r sens_pr, cache = TRUE}
+m_pr_crude <- svyglm(f_crude, design = des, family = quasipoisson(link = "log"))
+m_pr_adj   <- svyglm(f_adj,   design = des, family = quasipoisson(link = "log"))
+rbind(crude_PR = or_of(m_pr_crude), adjusted_PR = or_of(m_pr_adj)) |> round(3)
+# (columns are labelled "OR" by the helper but are prevalence ratios here)
+```
+
+# 11. Presentation-ready tables (FP7 format)
+
+Following the FP7 template: only the main exposure is shown, with 1.0 (ref.) for the reference group, unadjusted and adjusted ORs side by side, insurance strata as extra columns, and footnotes listing the adjustment variables.
+
+```{r tables_ppt}
+library(flextable)
+fmt_or <- function(or, l, u) sprintf("%.2f (%.2f to %.2f)", or, l, u)   # template style
+fmt_p  <- function(p) ifelse(p < 0.001, "<0.001", sprintf("%.3f", p))
+
+# screened n / N (weighted %) by provider status
+cnt <- an |> group_by(prov) |> summarise(n = sum(ldct), N = n(), .groups = "drop")
+wpct <- svyby(~ ldct, ~ prov, des, svymean)
+cnt$wpct <- 100 * coef(wpct)[as.character(cnt$prov)]
+
+oc <- or_of(m_crude); oa <- or_of(m_adj)
+table2_df <- data.frame(
+  Provider   = c("No", "Yes"),
+  Screened   = sprintf("%s/%s (%.1f%%)", formatC(cnt$n, big.mark = ",", format = "d"),
+                       formatC(cnt$N, big.mark = ",", format = "d"), cnt$wpct),
+  All_U      = c("1.0 (ref.)", fmt_or(oc["OR"], oc["LCL"], oc["UCL"])),
+  All_A      = c("1.0 (ref.)", fmt_or(oa["OR"], oa["LCL"], oa["UCL"])),
+  Ins_U      = c("1.0 (ref.)", with(strat_or_crude[1, ], fmt_or(OR, LCL, UCL))),
+  Ins_A      = c("1.0 (ref.)", with(strat_or[1, ],       fmt_or(OR, LCL, UCL))),
+  Unins_U    = c("1.0 (ref.)", with(strat_or_crude[2, ], fmt_or(OR, LCL, UCL))),
+  Unins_A    = c("1.0 (ref.)", with(strat_or[2, ],       fmt_or(OR, LCL, UCL)))
+)
+
+adj_list <- "health insurance, age group, sex, race/ethnicity, education, household income, marital status, smoking status, pack-years, COPD, and prior cancer"
+table2_ft <- flextable(table2_df) |>
+  set_header_labels(Provider = "Personal health care provider",
+                    Screened = "Screened, n/N (weighted %)",
+                    All_U = "Unadjusted", All_A = "Adjusted",
+                    Ins_U = "Unadjusted", Ins_A = "Adjusted",
+                    Unins_U = "Unadjusted", Unins_A = "Adjusted") |>
+  add_header_row(values = c("", "", "Overall", "Insured", "Uninsured"),
+                 colwidths = c(1, 1, 2, 2, 2)) |>
+  # superscript a/b on the "Adjusted" headers (row 2 of the header)
+  compose(part = "header", i = 2, j = 4, value = as_paragraph("Adjusted", as_sup("a"))) |>
+  compose(part = "header", i = 2, j = c(6, 8), value = as_paragraph("Adjusted", as_sup("b"))) |>
+  add_footer_lines("Values are survey-weighted odds ratios (95% CI) for past-year LDCT screening, BRFSS 2024.") |>
+  add_footer_lines(values = as_paragraph(as_sup("a"), paste0(" Adjusted for ", adj_list, "."))) |>
+  add_footer_lines(values = as_paragraph(as_sup("b"), paste0(
+    " From the adjusted model with a provider x insurance interaction term (same covariates as a); ",
+    "unadjusted stratum ORs from a model with provider, insurance and their interaction only. ",
+    "Design-based Wald test for interaction: p = ", fmt_p(int_wald$p), "."))) |>
+  theme_booktabs() |> align(align = "center", part = "header") |>
+  align(j = 3:8, align = "center", part = "body") |> fontsize(size = 9, part = "all") |>
+  width(j = 1, width = 1.3) |> width(j = 2, width = 1.4) |> width(j = 3:8, width = 1.1) |>
+  set_table_properties(layout = "fixed")      # fits a 10-inch slide
+table2_ft
+```
+
+```{r table3_sens}
+pr <- or_of(m_pr_adj)
+sens_rows <- data.frame(
+  Analysis = c("Main analysis: adjusted OR",
+               "Adjusted prevalence ratio (Poisson, log link)",
+               "Ages 50-64 only: insured, adjusted OR",
+               "Ages 50-64 only: uninsured, adjusted OR"),
+  Estimate = c(fmt_or(oa["OR"], oa["LCL"], oa["UCL"]),
+               fmt_or(pr["OR"], pr["LCL"], pr["UCL"]),
+               with(strat_or_5064[1, ], fmt_or(OR, LCL, UCL)),
+               with(strat_or_5064[2, ], fmt_or(OR, LCL, UCL)))
+)
+if (!is.null(m_noinfl)) {
+  oi <- or_of(m_noinfl)
+  sens_rows <- rbind(sens_rows, data.frame(
+    Analysis = "Excluding influential observations: adjusted OR",
+    Estimate = fmt_or(oi["OR"], oi["LCL"], oi["UCL"])))
+}
+table3_ft <- flextable(sens_rows) |>
+  set_header_labels(Analysis = "Sensitivity analysis",
+                    Estimate = "Personal provider vs none (95% CI)") |>
+  add_footer_lines(c(
+    paste0("All models adjusted for ", adj_list, "."),
+    paste0("Ages 50-64 interaction p = ", fmt_p(int_wald_5064$p), ".")
+  )) |>
+  theme_booktabs() |> fontsize(size = 10, part = "all") |> autofit()
+table3_ft
+```
+
+```{r assumptions_table}
+gvif_adj <- v[, "GVIF^(1/(2*Df))"]^2            # comparable to ordinary VIF
+nice <- c(prov = "Personal provider", ins = "Health insurance", agecat = "Age group",
+          sex = "Sex", race = "Race/ethnicity", educ = "Education", income = "Household income",
+          marital = "Marital status", smk = "Smoking status", pkyr_cat = "Pack-years",
+          copd = "COPD", cancer = "Prior cancer")
+names(gvif_adj) <- nice[names(gvif_adj)]
+infl_screened <- sum(an$ldct[cooks > cook_cut], na.rm = TRUE)
+assump_df <- data.frame(
+  Check = c("Binary outcome", "Independence of observations",
+            "Events per parameter (interaction model)",
+            "Multicollinearity (largest adjusted GVIF)",
+            "Influential observations (Cook's D)",
+            "Influential observations (DFBETAS for provider)",
+            "Linearity of the logit"),
+  Result = c("Yes (screened vs not)",
+             "Handled with strata, PSU and weights in the survey design",
+             sprintf("%d events / %d parameters = %.1f", n_events, n_param, n_events / n_param),
+             sprintf("%.2f (%s)", max(gvif_adj), names(which.max(gvif_adj))),
+             sprintf("%s flagged (%s, cut-off %.3g); %.0f%% of them were screened cases; %s",
+                     format(sum(cooks > cook_cut, na.rm = TRUE), big.mark = ","), cook_method, cook_cut,
+                     100 * infl_screened / max(1, sum(cooks > cook_cut, na.rm = TRUE)),
+                     if (is.null(m_noinfl)) "all observations retained" else "refit without them in Table 3"),
+             sprintf("%s observations above cut-off %.3g (%s)",
+                     format(sum(abs(dfb_prov) > cut, na.rm = TRUE), big.mark = ","), cut, dfb_method),
+             "Not applicable: all predictors categorical")
+)
+assump_ft <- flextable(assump_df) |>
+  set_header_labels(Check = "Assumption", Result = "Result") |>
+  theme_booktabs() |> fontsize(size = 10, part = "all") |> autofit()
+assump_ft
+```
+
+# 12. Forest plot
+
+```{r forest, fig.width = 7, fig.height = 3}
+plot_df <- rbind(
+  data.frame(label = "Overall, unadjusted", t(or_of(m_crude)[1:3])),
+  data.frame(label = "Overall, adjusted",   t(or_of(m_adj)[1:3])),
+  data.frame(label = paste0(strat_or$stratum, ", adjusted"),
+             OR = strat_or$OR, LCL = strat_or$LCL, UCL = strat_or$UCL)
+)
+plot_df$label <- factor(plot_df$label, levels = rev(plot_df$label))
+
+p_forest <- ggplot(plot_df, aes(x = OR, y = label)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_errorbarh(aes(xmin = LCL, xmax = UCL), height = 0.2) +
+  geom_point(size = 2.5) +
+  scale_x_log10() +
+  labs(x = "Odds ratio (95% CI), log scale: personal provider vs none", y = NULL,
+       title = "Personal health care provider and past-year LDCT screening") +
+  theme_minimal(base_size = 11)
+p_forest
+ggsave("output/figure_forest.png", p_forest, width = 7, height = 3, dpi = 300, bg = "white")
+```
+
+# 13. Export for PowerPoint and Word
+
+Tables are exported as **editable** PowerPoint tables (no screenshots, per FP7) and as Word files.
+
+```{r export}
+save_as_pptx("Table 2. Provider and past-year LDCT screening" = table2_ft,
+             "Table 3. Sensitivity analyses" = table3_ft,
+             "Assumption checks" = assump_ft,
+             path = "output/tables_for_slides.pptx")
+save_as_docx("Table 2" = table2_ft, "Table 3" = table3_ft, "Assumption checks" = assump_ft,
+             path = "output/tables_2_3.docx")
+if (exists("table1")) {
+  t1_ft <- as_flex_table(table1) |> fontsize(size = 9, part = "all")
+  save_as_pptx("Table 1. Characteristics by personal provider status" = t1_ft,
+               path = "output/table1_for_slides.pptx")
+  save_as_docx("Table 1" = t1_ft, path = "output/table1.docx")
+}
+```
+
+## 13.1 Analytic dataset for GitHub (FP6)
+
+BRFSS is public-use data, but the raw file is too large for GitHub. This saves the analytic sample only (about 25,000 rows), with the design variables, so the main models can be re-run without downloading the raw file.
+
+```{r save_analytic}
+dir.create("data", showWarnings = FALSE)
+analytic_out <- brfss |>
+  filter(analytic) |>
+  select(x_STATE, x_STSTR, x_PSU, x_LLCPWT,            # survey design
+         ldct, prov, ins,                             # outcome, exposure, modifier
+         age, agecat, sex, race, educ, income, marital,
+         smk, packyrs, pkyr_cat, yrs_quit, copd, cancer,
+         checkup, costbar)
+write.csv(analytic_out, "data/analytic_brfss2024.csv", row.names = FALSE)
+dim(analytic_out)
+```
+
+# 14. Key numbers for the abstract (FP5)
+
+```{r abstract_numbers}
+ov <- svyciprop(~ I(ldct == 1), des, method = "logit")
+cat(
+  "Analytic sample (unweighted n):", format(sum(brfss$analytic), big.mark = ","), "\n",
+  "Weighted population:", format(round(sum(weights(des))), big.mark = ","), "\n",
+  sprintf("Past-year LDCT, weighted %%: %.1f (95%% CI %.1f-%.1f)\n",
+          100 * coef(ov), 100 * attr(ov, "ci")[1], 100 * attr(ov, "ci")[2]),
+  sprintf("Screened with provider: %.1f%%; without provider: %.1f%%\n",
+          cnt$wpct[cnt$prov == "Yes"], cnt$wpct[cnt$prov == "No"]),
+  "Unadjusted OR:", fmt_or(oc["OR"], oc["LCL"], oc["UCL"]), "\n",
+  "Adjusted OR:  ", fmt_or(oa["OR"], oa["LCL"], oa["UCL"]), "\n",
+  "Interaction p (Wald):", fmt_p(int_wald$p), "\n",
+  "Insured adjusted OR:  ", with(strat_or[1, ], fmt_or(OR, LCL, UCL)), "\n",
+  "Uninsured adjusted OR:", with(strat_or[2, ], fmt_or(OR, LCL, UCL)), "\n",
+  "Adjusted PR:", fmt_or(pr["OR"], pr["LCL"], pr["UCL"]), "\n"
+)
+```
+
+```{r session}
+sessionInfo()
+```
