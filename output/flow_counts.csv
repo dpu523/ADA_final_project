@@ -1,0 +1,12 @@
+"step","n_remaining","n_excluded"
+"BRFSS 2024 total records",457670,NA
+"49 states + DC (territories removed)",450353,7317
+"Aged 50-79",242012,208341
+"Ever smoked >=100 cigarettes",99300,142712
+"Known current/former smoking status",98969,331
+"Pack-years and years since quitting computable",90508,8461
+">=20 pack-years",41535,48973
+"Current smoker or quit <=15 years (USPSTF-eligible)",29447,12088
+"Non-missing outcome (past-year LDCT)",27286,2161
+"Non-missing exposure (personal provider)",27107,179
+"Non-missing covariates (ANALYTIC SAMPLE)",25474,1633
