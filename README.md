@@ -17,8 +17,8 @@ This repository contains the R Markdown code, an analytic dataset, and the outpu
 - `output/`: Tables and figures made by the code
   - `flow_counts.csv`, `figure1_flow.png`: Number of respondents excluded at each step (Figure 1)
   - `figure_dag.png`: DAG used to choose confounders
-  - `table1.docx`, `table1_for_slides.pptx`: Table 1 (characteristics by provider status)
-  - `tables_2_3.docx`, `tables_for_slides.pptx`: Table 2 (main results), Table 3 (sensitivity analyses), and assumption checks
+  - `table1.docx`: Table 1 (characteristics by provider status)
+  - `tables_2_3.docx`: Table 2 (main results), Table 3 (sensitivity analyses), and assumption checks
   - `figure_forest.png`: Forest plot of the odds ratios
 - `README.md`: This file
 
